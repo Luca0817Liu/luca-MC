@@ -69,16 +69,16 @@ export const HUD: React.FC<HUDProps> = ({
   const joystickRef = useRef<HTMLDivElement>(null);
   const [touchStart, setTouchStart] = useState<{ x: number; y: number } | null>(null);
   const [joystickOffset, setJoystickOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [lastDamageFlash, setLastDamageFlash] = useState(false);
+  const [damageVignette, setDamageVignette] = useState(false);
 
-  // Red damage screen flash effect - DISABLED: replaced by localized mining particles
-  // useEffect(() => {
-  //   if (hp < 20 && hp > 0) {
-  //     setLastDamageFlash(true);
-  //     const t = setTimeout(() => setLastDamageFlash(false), 300);
-  //     return () => clearTimeout(t);
-  //   }
-  // }, [hp]);
+  // Subtle screen-edge damage vignette (not full screen flash)
+  useEffect(() => {
+    if (hp < 20 && hp > 0) {
+      setDamageVignette(true);
+      const t = setTimeout(() => setDamageVignette(false), 400);
+      return () => clearTimeout(t);
+    }
+  }, [hp]);
 
   // Detect mobile environment
   useEffect(() => {
@@ -306,8 +306,22 @@ export const HUD: React.FC<HUDProps> = ({
         <div className="h-3 w-[2px] bg-white opacity-85 absolute"></div>
       </div>
 
-      {/* 3. AMBIENT SCREEN DAMAGE/BURNING TINTS OVERLAYS - DISABLED */}
-      {/* Screen flash removed - damage is now shown via localized particle effects only */}
+      {/* 3. SUBTLE SCREEN-EDGE DAMAGE VIGNETTE */}
+      <AnimatePresence>
+        {damageVignette && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15 }}
+            className="absolute inset-0 pointer-events-none z-10"
+            style={{
+              boxShadow: "inset 0 0 80px 20px rgba(255, 0, 0, 0.3)",
+              background: "radial-gradient(ellipse at center, transparent 60%, rgba(255, 0, 0, 0.12) 100%)",
+            }}
+          />
+        )}
+      </AnimatePresence>
 
       {/* 4. MOBILE TOUCH INTERACTION HUD CONTROLS */}
       {showJoystick && (
@@ -392,7 +406,7 @@ export const HUD: React.FC<HUDProps> = ({
                 return (
                   <motion.span
                     key={idx}
-                    animate={lastDamageFlash ? { y: [0, -3, 0] } : {}}
+                    animate={damageVignette ? { y: [0, -3, 0] } : {}}
                     transition={{ delay: idx * 0.03 }}
                     className="text-red-500 font-bold text-xs"
                   >

@@ -166,6 +166,7 @@ export class GameEngine {
   private lavaDamageTimer = 0;
   private suffocationTimer = 0;
   private hungerTimer = 0;
+  private attackCooldown = 0;
   private stats = {
     blocksMined: 0,
     blocksPlaced: 0,
@@ -1126,6 +1127,14 @@ export class GameEngine {
     // 2. Physics & Player Movement
     this.updatePlayerMovement();
 
+    // 2a. Attack cooldown tick
+    if (this.attackCooldown > 0) {
+      this.attackCooldown -= 0.016;
+    }
+
+    // 2b. Nearby mob transparency (prevent view obstruction)
+    this.updateMobTransparency();
+
     // 3. Entity and Mob AI updates
     this.updateMobs();
 
@@ -1428,6 +1437,7 @@ export class GameEngine {
             const m = mesh as THREE.Mesh;
             if (m.material) {
               (m.material as THREE.MeshLambertMaterial).emissive.setHex(0x000000);
+              (m.material as THREE.MeshLambertMaterial).emissiveIntensity = 0.3;
             }
           });
         }
@@ -1645,20 +1655,26 @@ export class GameEngine {
 
   // Attack closest mob in front of player
   public attackMob() {
-    const swordRange = 2.5;
-    const forwardVec = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(this.cameraPitch, this.cameraYaw, 0));
-    
-    // Check if player points at a mob within 2.5 blocks range
+    // Cooldown check
+    if (this.attackCooldown > 0) return;
+    this.attackCooldown = 0.4;
+
+    const swordRange = 3.0;
+    const forwardVec = this.poolVec3_forward.set(0, 0, -1)
+      .applyEuler(new THREE.Euler(this.cameraPitch, this.cameraYaw, 0));
+
+    // Find the closest mob in front of player (wider angle, more forgiving)
     let targetedMob: Mob | null = null;
     let minDist = swordRange;
 
     this.mobs.forEach((mob) => {
       const dist = this.playerPos.distanceTo(mob.position);
       if (dist < minDist) {
-        // Angle verification
-        const toMob = new THREE.Vector3().subVectors(mob.position, this.playerPos).normalize();
+        const toMob = this.poolVec3_temp2
+          .set(mob.position.x - this.playerPos.x, mob.position.y - this.playerPos.y, mob.position.z - this.playerPos.z)
+          .normalize();
         const dot = forwardVec.dot(toMob);
-        if (dot > 0.8) {
+        if (dot > 0.5) { // wider angle: was 0.8
           targetedMob = mob;
           minDist = dist;
         }
@@ -1668,47 +1684,119 @@ export class GameEngine {
     if (targetedMob) {
       const mob = targetedMob as Mob;
       audioManager.playHit();
-      
-      // Flash mob red
-      mob.flashColorTimer = 0.15;
+
+      // Flash mob WHITE (more visible than red)
+      mob.flashColorTimer = 0.2;
       mob.mesh.children.forEach((mesh) => {
         const m = mesh as THREE.Mesh;
-        (m.material as THREE.MeshLambertMaterial).emissive.setHex(0xff0000);
+        if (m.material) {
+          (m.material as THREE.MeshLambertMaterial).emissive.setHex(0xffffff);
+          (m.material as THREE.MeshLambertMaterial).emissiveIntensity = 1.5;
+        }
       });
 
-      // Sword slash particles
+      // Hit spark particles at impact point
+      this.spawnHitSparks(mob.position);
+
       let damage = this.selectedItem && this.selectedItem.strength ? this.selectedItem.strength : 2;
-      
+
       // Active Mods: Lightning Strike Mod
       if (this.activeMods.lightningStrike) {
         this.summonLightning(mob.position);
-        damage += 8; // Extra thunder damage!
+        damage += 8;
       }
 
       mob.hp -= damage;
       this.updateMobNameplate(mob);
 
-      // Knockback velocity
-      const knockVec = new THREE.Vector3().subVectors(mob.position, this.playerPos);
-      knockVec.y = 0;
-      knockVec.normalize().multiplyScalar(0.12);
+      // Strong knockback
+      const knockVec = this.poolVec3_temp
+        .set(mob.position.x - this.playerPos.x, 0, mob.position.z - this.playerPos.z)
+        .normalize()
+        .multiplyScalar(0.22);
       mob.velocity.add(knockVec);
-      mob.velocity.y = 0.15; // light hop on hit
+      mob.velocity.y = 0.2;
 
       if (mob.hp <= 0) {
-        // Mob killed!
+        // Kill explosion effect
+        this.spawnKillExplosion(mob.position);
         this.handleMobDeath(mob);
         this.mobs = this.mobs.filter((m) => m.id !== mob.id);
-        
         this.stats.mobsKilled++;
         this.triggerUpdateStats();
         this.checkAchievements();
       }
-      
+
       this.updateNearbyZombiesHUD();
     } else {
-      // Swipe air sword animation sound or action
+      // Swipe air - subtle feedback
+      audioManager.playBreak(BlockType.WOOD);
     }
+  }
+
+  // Hit impact sparks at mob position
+  private spawnHitSparks(pos: THREE.Vector3) {
+    const count = 12;
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const phi = Math.random() * Math.PI * 0.5;
+      const speed = 0.12 + Math.random() * 0.15;
+      this.particles.push({
+        position: new THREE.Vector3(pos.x, pos.y + 0.8, pos.z),
+        velocity: new THREE.Vector3(
+          Math.cos(phi) * Math.cos(angle) * speed,
+          Math.sin(phi) * speed + 0.04,
+          Math.cos(phi) * Math.sin(angle) * speed
+        ),
+        color: new THREE.Color(1, 1, 0.8 + Math.random() * 0.2),
+        size: 0.08 + Math.random() * 0.06,
+        life: 0,
+        maxLife: 12 + Math.floor(Math.random() * 8),
+        gravity: -0.005
+      });
+    }
+  }
+
+  // Kill explosion ring at mob death position
+  private spawnKillExplosion(pos: THREE.Vector3) {
+    const count = 20;
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2;
+      const speed = 0.2 + Math.random() * 0.15;
+      this.particles.push({
+        position: new THREE.Vector3(pos.x, pos.y + 0.8, pos.z),
+        velocity: new THREE.Vector3(
+          Math.cos(angle) * speed,
+          Math.random() * 0.2 + 0.05,
+          Math.sin(angle) * speed
+        ),
+        color: new THREE.Color().setHSL(0.05 + Math.random() * 0.15, 1, 0.5 + Math.random() * 0.3),
+        size: 0.1 + Math.random() * 0.12,
+        life: 0,
+        maxLife: 20 + Math.floor(Math.random() * 10),
+        gravity: -0.006
+      });
+    }
+  }
+
+  // Make nearby mobs translucent so they don't block player view
+  private updateMobTransparency() {
+    this.mobs.forEach((mob) => {
+      const dist = this.playerPos.distanceTo(mob.position);
+      const targetOpacity = dist < 1.8 ? 0.3 : 1.0;
+
+      mob.mesh.children.forEach((child) => {
+        const mesh = child as THREE.Mesh;
+        if (mesh.material) {
+          const mat = mesh.material as THREE.MeshLambertMaterial;
+          // Smooth transition
+          mat.opacity = mat.opacity !== undefined
+            ? mat.opacity + (targetOpacity - mat.opacity) * 0.15
+            : targetOpacity;
+          mat.transparent = mat.opacity < 0.95;
+        }
+      });
+    });
   }
 
   // Particle System Update (only when particles exist)
