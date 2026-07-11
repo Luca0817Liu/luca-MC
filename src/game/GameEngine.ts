@@ -147,6 +147,9 @@ export class GameEngine {
   private pendingFullRebuild = false;
   private rebuildTimer: number | null = null;
 
+  // Temporary meshes for instant placement feedback
+  private tempMeshes: THREE.Mesh[] = [];
+
   // Frame counters for throttled checks
   private frameCount = 0;
 
@@ -317,20 +320,12 @@ export class GameEngine {
     this._rebuildMeshesSync();
   }
 
-  // Async chunked mesh rebuilding - yields to main thread to keep UI responsive
+  // Async chunked mesh rebuilding - builds new meshes first, then swaps to avoid black screen
   public async rebuildVoxelMeshesAsync(onProgress?: (progress: number) => void): Promise<void> {
-    // Clean old instanced meshes
-    Object.values(this.instancedMeshes).forEach((mesh) => {
-      this.scene.remove(mesh);
-      mesh.geometry.dispose();
-    });
-    this.instancedMeshes = {};
-
-    // 1. Count visible blocks per type
+    // 1. Count visible blocks per type (using temp storage, old meshes still visible)
     const blockPositions: Record<number, THREE.Vector3[]> = {};
 
-    // Process by Y-layers in chunks to show progress
-    const CHUNK_LAYERS = 4; // layers per chunk
+    const CHUNK_LAYERS = 4;
     const totalChunks = Math.ceil(WORLD_HEIGHT / CHUNK_LAYERS);
 
     for (let chunk = 0; chunk < totalChunks; chunk++) {
@@ -373,20 +368,19 @@ export class GameEngine {
         }
       }
 
-      // Report progress: scanning phase = 50% of total
       if (onProgress) {
         onProgress(((chunk + 1) / totalChunks) * 0.5);
       }
 
-      // Yield to main thread
       if (chunk < totalChunks - 1) {
         await new Promise(resolve => requestAnimationFrame(resolve));
       }
     }
 
-    // 2. Instantiate meshes for each BlockType
+    // 2. Build new meshes in temp storage
     const boxGeo = new THREE.BoxGeometry(1, 1, 1);
     const matrix = new THREE.Matrix4();
+    const newMeshes: Record<number, THREE.InstancedMesh> = {};
     const typeEntries = Object.entries(blockPositions);
     const totalTypes = typeEntries.length;
     let typeIndex = 0;
@@ -415,19 +409,25 @@ export class GameEngine {
       });
 
       instMesh.instanceMatrix.needsUpdate = true;
-      this.scene.add(instMesh);
-      this.instancedMeshes[type] = instMesh;
+      newMeshes[type] = instMesh;
 
       typeIndex++;
       if (onProgress && totalTypes > 0) {
-        onProgress(0.5 + (typeIndex / totalTypes) * 0.5); // instancing = 50-100% of total
+        onProgress(0.5 + (typeIndex / totalTypes) * 0.5);
       }
 
-      // Yield every 2 types
       if (typeIndex % 2 === 0 && typeIndex < totalTypes) {
         await new Promise(resolve => requestAnimationFrame(resolve));
       }
     }
+
+    // 3. ATOMIC SWAP: remove old meshes, add new ones — no black screen gap
+    Object.values(this.instancedMeshes).forEach((mesh) => {
+      this.scene.remove(mesh);
+      mesh.geometry.dispose();
+    });
+    this.instancedMeshes = newMeshes;
+    Object.values(newMeshes).forEach((mesh) => this.scene.add(mesh));
   }
 
   private _rebuildMeshesSync() {
@@ -531,8 +531,49 @@ export class GameEngine {
     }
   }
 
+  // Instantly hide a block instance by moving it far away (public for dig use)
+  private hideBlockInstance(x: number, y: number, z: number) {
+    for (const [type, mesh] of Object.entries(this.instancedMeshes)) {
+      for (let i = 0; i < mesh.count; i++) {
+        mesh.getMatrixAt(i, this.poolMatrix);
+        this.poolVec3_temp.setFromMatrixPosition(this.poolMatrix);
+        if (Math.round(this.poolVec3_temp.x) === x &&
+            Math.round(this.poolVec3_temp.y) === y &&
+            Math.round(this.poolVec3_temp.z) === z) {
+          this.poolMatrix.makeTranslation(0, -1000, 0);
+          mesh.setMatrixAt(i, this.poolMatrix);
+          mesh.instanceMatrix.needsUpdate = true;
+          return;
+        }
+      }
+    }
+  }
+
+  // Instantly create a temporary block mesh for placement feedback
+  private createTempBlock(x: number, y: number, z: number, blockType: BlockType) {
+    const matData = this.activeMaterials[blockType];
+    if (!matData) return;
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const mesh = Array.isArray(matData)
+      ? new THREE.Mesh(geo, matData)
+      : new THREE.Mesh(geo, matData);
+    mesh.position.set(x, y, z);
+    this.scene.add(mesh);
+    this.tempMeshes.push(mesh);
+  }
+
+  // Remove all temporary block meshes (called before rebuild)
+  private clearTempBlocks() {
+    this.tempMeshes.forEach((mesh) => {
+      this.scene.remove(mesh);
+      mesh.geometry.dispose();
+    });
+    this.tempMeshes = [];
+  }
+
   // Schedule a full rebuild on next idle frame (debounced)
   private scheduleFullRebuild() {
+    this.clearTempBlocks(); // remove temp meshes before rebuild
     if (this.pendingFullRebuild) return;
     this.pendingFullRebuild = true;
 
@@ -701,7 +742,10 @@ export class GameEngine {
           audioManager.playBreak(hitBlock);
           this.world.setBlock(bx, by, bz, BlockType.AIR);
 
-          // Spawn particle explosion!
+          // INSTANT hide: move the block's instance far away immediately
+          this.hideBlockInstance(bx, by, bz);
+
+          // Spawn particle explosion at the block center
           this.spawnBlockParticles(bx, by, bz, hitBlock);
 
           // Active Mods: Vein Miner (Chain Mine)
@@ -789,8 +833,8 @@ export class GameEngine {
             this.world.setBlock(px, py, pz, placeType);
             audioManager.playPlace();
 
-            // Spawn slight placement puff particles
-            this.spawnPlacementParticles(px, py, pz);
+            // INSTANT show: create temporary block mesh immediately
+            this.createTempBlock(px, py, pz, placeType);
 
             this.stats.blocksPlaced++;
             
