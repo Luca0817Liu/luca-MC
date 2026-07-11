@@ -1,0 +1,6 @@
+{
+  "name": "Minecraft 3D Voxel Game",
+  "description": "一个高复刻《我的世界》风格的网页3D体素沙盒建造生存游戏，包含生存/创造双模式、立体多层地下隐藏空间、独立群系和雷达地图。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
