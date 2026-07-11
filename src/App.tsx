@@ -8,6 +8,7 @@ import { audioManager } from "./utils/audio";
 import { Menu } from "./components/Menu";
 import { HUD } from "./components/HUD";
 import { CraftingPanel } from "./components/CraftingPanel";
+import { LoadingScreen } from "./components/LoadingScreen";
 
 // Starter Item Pack for a solid, fun, non-grindy immediate sandbox experience
 const createStarterInventory = (): (Item | null)[] => {
@@ -50,6 +51,11 @@ export default function App() {
   // Active Screen states
   const [isGameActive, setIsGameActive] = useState(false);
   const [tabActive, setTabActive] = useState<"hud" | "craft" | "smelt" | "inventory" | "chest" | "pause" | "mods">("pause");
+
+  // Loading state
+  const [isLoading, setIsLoading] = useState(false);
+  const [loadProgress, setLoadProgress] = useState(0);
+  const [loadStage, setLoadStage] = useState("terrain");
 
   const [activeMods, setActiveMods] = useState({
     superJump: false,
@@ -205,7 +211,7 @@ export default function App() {
   const [playerZ, setPlayerZ] = useState(24);
   const [worldBlocksSave, setWorldBlocksSave] = useState<Record<string, number>>({});
 
-  // 1. Initial State Loading on Mount
+  // 1. Initial State Loading on Mount (LIGHTWEIGHT - no world generation)
   useEffect(() => {
     // Load muting
     const savedMuted = localStorage.getItem("minecraft_muted") === "true";
@@ -227,17 +233,16 @@ export default function App() {
     const savedInv = localStorage.getItem("minecraft_inventory_bag");
     if (savedInv) setInventory(JSON.parse(savedInv));
 
-    // Initialize stable world instance
+    // Create world instance (don't generate yet - defer to game start)
     const worldInstance = new World();
-    // Load blocks from save if exists
+    worldRef.current = worldInstance;
+
+    // Load world from save if exists, otherwise mark as needing generation
     const savedBlocks = localStorage.getItem("minecraft_world_blocks");
     if (savedBlocks) {
       worldInstance.blocks = JSON.parse(savedBlocks);
-    } else {
-      worldInstance.generateWorld();
+      setWorldBlocksSave({ ...worldInstance.blocks });
     }
-    worldRef.current = worldInstance;
-    setWorldBlocksSave({ ...worldInstance.blocks });
 
     // Load chest contents
     const savedChests = localStorage.getItem("minecraft_world_chests");
@@ -324,28 +329,42 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeys);
   }, [isGameActive, tabActive]);
 
-  // Start voxel 3D game sandbox viewport
-  const handleStartGame = (mode: GameMode) => {
+  // Start voxel 3D game sandbox viewport (async with loading screen)
+  const handleStartGame = async (mode: GameMode) => {
     setCurrentMode(mode);
     setIsGameActive(true);
     setTabActive("hud");
+    setIsLoading(true);
+    setLoadProgress(0);
+    setLoadStage("terrain");
 
     // Start atmospheric BGM
     audioManager.setMute(isMuted);
-    audioManager.startBGM(mode === GameMode.CREATIVE ? "overworld" : "overworld");
+    audioManager.startBGM("overworld");
 
-    // Initialize 3D simulation once canvas mounts
-    setTimeout(() => {
-      if (containerRef.current && !engineRef.current && worldRef.current) {
-        const engine = new GameEngine(containerRef.current, worldRef.current, {
+    const world = worldRef.current!;
+
+    // Phase 1: Generate world if needed (async chunked)
+    if (Object.keys(world.blocks).length === 0) {
+      setLoadStage("terrain");
+      await world.generateWorldAsync((progress: number) => {
+        setLoadProgress(progress * 0.45); // terrain = 0-45%
+      });
+    }
+    setLoadProgress(45);
+    setWorldBlocksSave({ ...world.blocks });
+
+    // Phase 2: Build 3D meshes (async chunked)
+    setLoadStage("meshes");
+    await new Promise<void>(async (resolve) => {
+      if (containerRef.current && !engineRef.current) {
+        const engine = new GameEngine(containerRef.current, world, {
           onUpdateStats: (newHp, newHunger, newBreath, biome, stats) => {
             setHp(newHp);
             setHunger(newHunger);
             setBreath(newBreath);
             setActiveBiome(biome);
             setStatistics({ ...stats });
-
-            // Sync radar positions
             if (engineRef.current) {
               setPlayerX(engineRef.current.playerPos.x);
               setPlayerY(engineRef.current.playerPos.y);
@@ -380,14 +399,43 @@ export default function App() {
         engine.setGameMode(mode);
         engine.setQuality(quality);
         engineRef.current = engine;
+
+        // Await the async mesh rebuilding
+        await engine.rebuildVoxelMeshesAsync((progress: number) => {
+          setLoadProgress(45 + progress * 0.45); // meshes = 45-90%
+        });
+        setLoadProgress(90);
+        resolve();
       } else if (engineRef.current) {
         engineRef.current.setGameMode(mode);
-        engineRef.current.rebuildVoxelMeshes();
+        await engineRef.current.rebuildVoxelMeshesAsync((progress: number) => {
+          setLoadProgress(45 + progress * 0.45);
+        });
+        setLoadProgress(90);
+        resolve();
+      } else {
+        resolve();
       }
-    }, 100);
+    });
+
+    // Phase 3: Spawn mobs (reduced count, async)
+    setLoadStage("mobs");
+    if (engineRef.current) {
+      engineRef.current.spawnMobsAsync(15, (progress: number) => {
+        setLoadProgress(90 + progress * 0.1); // mobs = 90-100%
+      });
+    }
+
+    // Complete!
+    setLoadProgress(100);
+    setLoadStage("complete");
+
+    // Brief delay to show 100% complete
+    await new Promise(r => setTimeout(r, 300));
+    setIsLoading(false);
   };
 
-  const handleResetWorld = () => {
+  const handleResetWorld = async () => {
     // Wipe saves
     localStorage.removeItem("minecraft_world_blocks");
     localStorage.removeItem("minecraft_world_chests");
@@ -399,17 +447,32 @@ export default function App() {
     setUnlockedAchievements([]);
     setInventory(createStarterInventory());
 
+    // Show loading screen during regeneration
+    setIsLoading(true);
+    setLoadProgress(0);
+    setLoadStage("terrain");
+
     // Regenerate fresh world
     const worldInstance = new World();
-    worldInstance.generateWorld();
+    await worldInstance.generateWorldAsync((progress: number) => {
+      setLoadProgress(progress * 0.5);
+    });
     worldRef.current = worldInstance;
     setWorldBlocksSave({ ...worldInstance.blocks });
 
+    // Rebuild meshes
+    setLoadStage("meshes");
     if (engineRef.current) {
-      // Re-mount fresh world blocks to engine
-      // Trigger full page reload to ensure absolute stable reset
-      window.location.reload();
+      engineRef.current.world = worldInstance;
+      await engineRef.current.rebuildVoxelMeshesAsync((progress: number) => {
+        setLoadProgress(50 + progress * 0.5);
+      });
     }
+
+    setLoadProgress(100);
+    setLoadStage("complete");
+    await new Promise(r => setTimeout(r, 300));
+    setIsLoading(false);
   };
 
   const handleAchievementUnlocked = (id: string, title: string) => {
@@ -480,12 +543,17 @@ export default function App() {
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-black text-white select-none">
-      
+
+      {/* 0. LOADING SCREEN (shown during async world generation) */}
+      {isLoading && (
+        <LoadingScreen progress={loadProgress} stage={loadStage} />
+      )}
+
       {/* 3D WebGL Canvas container element viewport */}
       <div
         ref={containerRef}
         className={`w-full h-full transition-all duration-300 ${
-          tabActive !== "hud" ? "blur-md pointer-events-none scale-95" : ""
+          tabActive !== "hud" || isLoading ? "blur-md pointer-events-none scale-95" : ""
         }`}
       />
 

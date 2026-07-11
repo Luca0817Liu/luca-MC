@@ -177,110 +177,7 @@ export class World {
     this.chests = {};
 
     // 1. Procedural Terrain Generation
-    for (let x = 0; x < WORLD_WIDTH; x++) {
-      for (let z = 0; z < WORLD_DEPTH; z++) {
-        // Base terrain profile
-        const w1 = WORLD_WIDTH / 3;
-        const w2 = (WORLD_WIDTH * 2) / 3;
-        const d1 = WORLD_DEPTH / 3;
-        const d2 = (WORLD_DEPTH * 2) / 3;
-
-        const isSnow = x < w1 && z > d2;
-        const isJungle = x < w1 && z < d1;
-        const isDesert = x > w2 && z < d1;
-        const isOcean = x > w2 && z > d2;
-
-        let baseHeight = 20;
-        let amp = 3;
-
-        if (isSnow) {
-          // Alpine mountains
-          baseHeight = 22;
-          amp = 6;
-        } else if (isJungle) {
-          // Lush hills
-          baseHeight = 21;
-          amp = 4;
-        } else if (isDesert) {
-          // Dunes
-          baseHeight = 20;
-          amp = 2.5;
-        } else if (isOcean) {
-          // Ocean depression
-          baseHeight = 12;
-          amp = 1.5;
-        }
-
-        const wave1 = Math.sin(x * 0.12) * Math.cos(z * 0.12) * amp;
-        const wave2 = Math.sin(x * 0.04) * Math.sin(z * 0.04) * (amp * 1.5);
-        const finalHeight = Math.floor(baseHeight + wave1 + wave2);
-
-        // Fill columns
-        for (let y = 0; y < WORLD_HEIGHT; y++) {
-          if (y === 0) {
-            // Bedrock layer
-            this.setBlock(x, y, z, BlockType.STONE);
-          } else if (y < finalHeight - 4) {
-            // Underground Stone / Ore layers
-            let blockType = BlockType.STONE;
-
-            // Generate sparse ores procedurally
-            const rand = Math.random();
-            if (y < 8 && rand < 0.015) blockType = BlockType.DIAMOND_ORE;
-            else if (y < 12 && rand < 0.02) blockType = BlockType.GOLD_ORE;
-            else if (y < 18 && rand < 0.035) blockType = BlockType.IRON_ORE;
-            else if (y < 24 && rand < 0.05) blockType = BlockType.COAL_ORE;
-
-            this.setBlock(x, y, z, blockType);
-          } else if (y < finalHeight) {
-            // Sub-surface layer (dirt/sand/sandstone)
-            if (isDesert) {
-              this.setBlock(x, y, z, BlockType.SANDSTONE);
-            } else if (isOcean) {
-              this.setBlock(x, y, z, BlockType.SAND);
-            } else {
-              this.setBlock(x, y, z, BlockType.DIRT);
-            }
-          } else if (y === finalHeight) {
-            // Top layer (Grass, Sand, Snow, Water)
-            if (isSnow) {
-              this.setBlock(x, y, z, BlockType.SNOW);
-            } else if (isDesert) {
-              this.setBlock(x, y, z, BlockType.SAND);
-            } else if (isOcean) {
-              this.setBlock(x, y, z, BlockType.SAND);
-            } else {
-              this.setBlock(x, y, z, BlockType.GRASS);
-            }
-          } else {
-            // Above ground (fill Ocean with water)
-            if (isOcean && y <= SEA_LEVEL) {
-              this.setBlock(x, y, z, BlockType.WATER);
-            } else {
-              this.setBlock(x, y, z, BlockType.AIR);
-            }
-          }
-        }
-
-        // Add vegetation/cacti on surface
-        const surfY = finalHeight;
-        if (surfY > SEA_LEVEL && surfY < WORLD_HEIGHT - 6) {
-          const vegRand = Math.random();
-          if (isJungle && vegRand < 0.12) {
-            this.generateTree(x, surfY + 1, z, true); // Jungle big tree
-          } else if (isSnow && vegRand < 0.04) {
-            this.generateTree(x, surfY + 1, z, false); // Pine snowy tree
-          } else if (isDesert && vegRand < 0.03) {
-            // Cactus
-            this.setBlock(x, surfY + 1, z, BlockType.WOOD);
-            this.setBlock(x, surfY + 2, z, BlockType.WOOD);
-            this.setBlock(x, surfY + 3, z, BlockType.WOOD);
-          } else if (!isOcean && !isDesert && !isSnow && vegRand < 0.03) {
-            this.generateTree(x, surfY + 1, z, false); // Normal oak tree
-          }
-        }
-      }
-    }
+    this.generateTerrain();
 
     // 2. CARVE AND BUILD THE FIVE EXCITING HIDDEN 3D STRUCTURES
     this.carveShallowCave();
@@ -293,6 +190,152 @@ export class World {
     this.createWaterfallSecret();
     this.createFloatingIslandCave();
     this.createSealedChamber();
+  }
+
+  // Async chunked world generation - yields to main thread every few rows
+  public async generateWorldAsync(onProgress?: (progress: number) => void): Promise<void> {
+    this.blocks = {};
+    this.chests = {};
+
+    // Phase 1: Terrain (90% of work)
+    await this.generateTerrainAsync(onProgress ? (p) => onProgress(p * 0.9) : undefined);
+
+    if (onProgress) onProgress(0.9);
+
+    // Phase 2: Structures (10% of work, synchronous since they're small)
+    this.carveShallowCave();
+    this.carveMineshaft();
+    this.carveLavaDungeon();
+    this.carveJungleTemple();
+    this.carveOceanRuins();
+    this.createWaterfallSecret();
+    this.createFloatingIslandCave();
+    this.createSealedChamber();
+
+    if (onProgress) onProgress(1.0);
+  }
+
+  private generateTerrain() {
+    for (let x = 0; x < WORLD_WIDTH; x++) {
+      this.generateTerrainColumn(x, WORLD_DEPTH);
+    }
+  }
+
+  // Async terrain generation - processes 5 rows per frame to keep UI responsive
+  private async generateTerrainAsync(onProgress?: (progress: number) => void): Promise<void> {
+    const CHUNK_SIZE = 5; // rows per animation frame
+    const totalChunks = Math.ceil(WORLD_WIDTH / CHUNK_SIZE);
+
+    for (let chunk = 0; chunk < totalChunks; chunk++) {
+      const startX = chunk * CHUNK_SIZE;
+      const endX = Math.min(startX + CHUNK_SIZE, WORLD_WIDTH);
+
+      for (let x = startX; x < endX; x++) {
+        this.generateTerrainColumn(x, WORLD_DEPTH);
+      }
+
+      if (onProgress) {
+        onProgress((chunk + 1) / totalChunks);
+      }
+
+      // Yield to main thread - let React render loading progress
+      if (chunk < totalChunks - 1) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+    }
+  }
+
+  // Extracted column generation for reuse
+  private generateTerrainColumn(x: number, maxZ: number) {
+    for (let z = 0; z < maxZ; z++) {
+      // Base terrain profile
+      const w1 = WORLD_WIDTH / 3;
+      const w2 = (WORLD_WIDTH * 2) / 3;
+      const d1 = maxZ / 3;
+      const d2 = (maxZ * 2) / 3;
+
+      const isSnow = x < w1 && z > d2;
+      const isJungle = x < w1 && z < d1;
+      const isDesert = x > w2 && z < d1;
+      const isOcean = x > w2 && z > d2;
+
+      let baseHeight = 20;
+      let amp = 3;
+
+      if (isSnow) {
+        baseHeight = 22;
+        amp = 6;
+      } else if (isJungle) {
+        baseHeight = 21;
+        amp = 4;
+      } else if (isDesert) {
+        baseHeight = 20;
+        amp = 2.5;
+      } else if (isOcean) {
+        baseHeight = 12;
+        amp = 1.5;
+      }
+
+      const wave1 = Math.sin(x * 0.12) * Math.cos(z * 0.12) * amp;
+      const wave2 = Math.sin(x * 0.04) * Math.sin(z * 0.04) * (amp * 1.5);
+      const finalHeight = Math.floor(baseHeight + wave1 + wave2);
+
+      // Fill columns
+      for (let y = 0; y < WORLD_HEIGHT; y++) {
+        if (y === 0) {
+          this.setBlock(x, y, z, BlockType.STONE);
+        } else if (y < finalHeight - 4) {
+          let blockType = BlockType.STONE;
+          const rand = Math.random();
+          if (y < 8 && rand < 0.015) blockType = BlockType.DIAMOND_ORE;
+          else if (y < 12 && rand < 0.02) blockType = BlockType.GOLD_ORE;
+          else if (y < 18 && rand < 0.035) blockType = BlockType.IRON_ORE;
+          else if (y < 24 && rand < 0.05) blockType = BlockType.COAL_ORE;
+          this.setBlock(x, y, z, blockType);
+        } else if (y < finalHeight) {
+          if (isDesert) {
+            this.setBlock(x, y, z, BlockType.SANDSTONE);
+          } else if (isOcean) {
+            this.setBlock(x, y, z, BlockType.SAND);
+          } else {
+            this.setBlock(x, y, z, BlockType.DIRT);
+          }
+        } else if (y === finalHeight) {
+          if (isSnow) {
+            this.setBlock(x, y, z, BlockType.SNOW);
+          } else if (isDesert) {
+            this.setBlock(x, y, z, BlockType.SAND);
+          } else if (isOcean) {
+            this.setBlock(x, y, z, BlockType.SAND);
+          } else {
+            this.setBlock(x, y, z, BlockType.GRASS);
+          }
+        } else {
+          if (isOcean && y <= SEA_LEVEL) {
+            this.setBlock(x, y, z, BlockType.WATER);
+          } else {
+            this.setBlock(x, y, z, BlockType.AIR);
+          }
+        }
+      }
+
+      // Add vegetation/cacti on surface
+      const surfY = finalHeight;
+      if (surfY > SEA_LEVEL && surfY < WORLD_HEIGHT - 6) {
+        const vegRand = Math.random();
+        if (isJungle && vegRand < 0.12) {
+          this.generateTree(x, surfY + 1, z, true);
+        } else if (isSnow && vegRand < 0.04) {
+          this.generateTree(x, surfY + 1, z, false);
+        } else if (isDesert && vegRand < 0.03) {
+          this.setBlock(x, surfY + 1, z, BlockType.WOOD);
+          this.setBlock(x, surfY + 2, z, BlockType.WOOD);
+          this.setBlock(x, surfY + 3, z, BlockType.WOOD);
+        } else if (!isOcean && !isDesert && !isSnow && vegRand < 0.03) {
+          this.generateTree(x, surfY + 1, z, false);
+        }
+      }
+    }
   }
 
   // Tree generator helper

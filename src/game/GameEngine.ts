@@ -58,7 +58,7 @@ export class GameEngine {
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
   private renderer!: THREE.WebGLRenderer;
-  private world: World;
+  public world: World;
   private callbacks: EngineCallbacks;
 
   // Render arrays
@@ -159,11 +159,12 @@ export class GameEngine {
 
     this.initThree();
     this.initEnvironment();
-    this.rebuildVoxelMeshes();
     this.initControls();
-    this.spawnInitialMobs();
 
-    // Start simulation loop
+    // Note: rebuildVoxelMeshes() and spawnInitialMobs() are now called externally
+    // via rebuildVoxelMeshesAsync() and spawnMobsAsync() for better loading UX
+
+    // Start simulation loop (renders empty scene until meshes are built)
     this.animate();
   }
 
@@ -293,6 +294,11 @@ export class GameEngine {
 
   // Optimize block rendering using InstancedMesh with back-face occlusion check
   public rebuildVoxelMeshes() {
+    this._rebuildMeshesSync();
+  }
+
+  // Async chunked mesh rebuilding - yields to main thread to keep UI responsive
+  public async rebuildVoxelMeshesAsync(onProgress?: (progress: number) => void): Promise<void> {
     // Clean old instanced meshes
     Object.values(this.instancedMeshes).forEach((mesh) => {
       this.scene.remove(mesh);
@@ -300,7 +306,118 @@ export class GameEngine {
     });
     this.instancedMeshes = {};
 
-    // 1. Group active blocks by type that are visible (adjacent to air/water/lava/etc)
+    // 1. Count visible blocks per type
+    const blockPositions: Record<number, THREE.Vector3[]> = {};
+
+    // Process by Y-layers in chunks to show progress
+    const CHUNK_LAYERS = 4; // layers per chunk
+    const totalChunks = Math.ceil(WORLD_HEIGHT / CHUNK_LAYERS);
+
+    for (let chunk = 0; chunk < totalChunks; chunk++) {
+      const startY = chunk * CHUNK_LAYERS;
+      const endY = Math.min(startY + CHUNK_LAYERS, WORLD_HEIGHT);
+
+      for (let x = 0; x < WORLD_WIDTH; x++) {
+        for (let y = startY; y < endY; y++) {
+          for (let z = 0; z < WORLD_DEPTH; z++) {
+            const type = this.world.getBlock(x, y, z);
+            if (type === BlockType.AIR) continue;
+
+            const neighbors = [
+              this.world.getBlock(x + 1, y, z),
+              this.world.getBlock(x - 1, y, z),
+              this.world.getBlock(x, y + 1, z),
+              this.world.getBlock(x, y - 1, z),
+              this.world.getBlock(x, y, z + 1),
+              this.world.getBlock(x, y, z - 1)
+            ];
+
+            const isVisible = neighbors.some(
+              (nb) =>
+                nb === BlockType.AIR ||
+                nb === BlockType.WATER ||
+                nb === BlockType.LAVA ||
+                nb === BlockType.GLASS ||
+                nb === BlockType.LEAVES ||
+                nb === BlockType.TORCH ||
+                nb === BlockType.LADDER
+            );
+
+            if (isVisible) {
+              if (!blockPositions[type]) {
+                blockPositions[type] = [];
+              }
+              blockPositions[type].push(new THREE.Vector3(x, y, z));
+            }
+          }
+        }
+      }
+
+      // Report progress: scanning phase = 50% of total
+      if (onProgress) {
+        onProgress(((chunk + 1) / totalChunks) * 0.5);
+      }
+
+      // Yield to main thread
+      if (chunk < totalChunks - 1) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+    }
+
+    // 2. Instantiate meshes for each BlockType
+    const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const matrix = new THREE.Matrix4();
+    const typeEntries = Object.entries(blockPositions);
+    const totalTypes = typeEntries.length;
+    let typeIndex = 0;
+
+    for (const [typeStr, positions] of typeEntries) {
+      const type = parseInt(typeStr);
+      const count = positions.length;
+      if (count === 0) continue;
+
+      const matData = this.activeMaterials[type];
+      if (!matData) continue;
+
+      let instMesh: THREE.InstancedMesh;
+      if (Array.isArray(matData)) {
+        instMesh = new THREE.InstancedMesh(boxGeo, matData, count);
+      } else {
+        instMesh = new THREE.InstancedMesh(boxGeo, matData, count);
+      }
+
+      instMesh.castShadow = this.quality === "high";
+      instMesh.receiveShadow = this.quality === "high";
+
+      positions.forEach((pos, idx) => {
+        matrix.makeTranslation(pos.x, pos.y, pos.z);
+        instMesh.setMatrixAt(idx, matrix);
+      });
+
+      instMesh.instanceMatrix.needsUpdate = true;
+      this.scene.add(instMesh);
+      this.instancedMeshes[type] = instMesh;
+
+      typeIndex++;
+      if (onProgress && totalTypes > 0) {
+        onProgress(0.5 + (typeIndex / totalTypes) * 0.5); // instancing = 50-100% of total
+      }
+
+      // Yield every 2 types
+      if (typeIndex % 2 === 0 && typeIndex < totalTypes) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+    }
+  }
+
+  private _rebuildMeshesSync() {
+    // Clean old instanced meshes
+    Object.values(this.instancedMeshes).forEach((mesh) => {
+      this.scene.remove(mesh);
+      mesh.geometry.dispose();
+    });
+    this.instancedMeshes = {};
+
     const blockPositions: Record<number, THREE.Vector3[]> = {};
 
     for (let x = 0; x < WORLD_WIDTH; x++) {
@@ -309,7 +426,6 @@ export class GameEngine {
           const type = this.world.getBlock(x, y, z);
           if (type === BlockType.AIR) continue;
 
-          // Check neighborhood visibility: only render if touching AIR, LAVA, WATER, GLASS, or leaves
           const neighbors = [
             this.world.getBlock(x + 1, y, z),
             this.world.getBlock(x - 1, y, z),
@@ -340,7 +456,6 @@ export class GameEngine {
       }
     }
 
-    // 2. Instantiate instanced mesh for each BlockType
     const boxGeo = new THREE.BoxGeometry(1, 1, 1);
     const matrix = new THREE.Matrix4();
 
@@ -354,7 +469,6 @@ export class GameEngine {
 
       let instMesh: THREE.InstancedMesh;
       if (Array.isArray(matData)) {
-        // Multi-faced material array support (use basic buffer geometry)
         instMesh = new THREE.InstancedMesh(boxGeo, matData, count);
       } else {
         instMesh = new THREE.InstancedMesh(boxGeo, matData, count);
@@ -652,6 +766,34 @@ export class GameEngine {
 
       this.spawnMob(type, new THREE.Vector3(mx, my, mz));
     }
+  }
+
+  // Async mob spawning - yields between spawns for smooth loading
+  public spawnMobsAsync(count: number, onProgress?: (progress: number) => void) {
+    const mobTypes: ("zombie" | "creeper" | "pig" | "sheep")[] = ["zombie", "creeper", "pig", "sheep"];
+    let spawned = 0;
+
+    const spawnBatch = () => {
+      const batchSize = 3;
+      for (let i = 0; i < batchSize && spawned < count; i++) {
+        const type = mobTypes[spawned % mobTypes.length];
+        const mx = 5 + Math.random() * (WORLD_WIDTH - 10);
+        const mz = 5 + Math.random() * (WORLD_DEPTH - 10);
+        const my = Math.floor(20 + Math.sin(mx * 0.12) * Math.cos(mz * 0.12) * 3) + 1;
+        this.spawnMob(type, new THREE.Vector3(mx, my, mz));
+        spawned++;
+      }
+
+      if (onProgress) {
+        onProgress(spawned / count);
+      }
+
+      if (spawned < count) {
+        requestAnimationFrame(spawnBatch);
+      }
+    };
+
+    spawnBatch();
   }
 
   private spawnMob(type: "zombie" | "skeleton" | "creeper" | "spider" | "pig" | "sheep", pos: THREE.Vector3) {
