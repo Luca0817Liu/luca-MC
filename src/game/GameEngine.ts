@@ -130,6 +130,26 @@ export class GameEngine {
   private targetBlock: { x: number; y: number; z: number; face: THREE.Vector3 } | null = null;
   private targetOutlineMesh!: THREE.BoxHelper;
 
+  // Object pools for GC-free per-frame operations
+  private poolRaycaster = new THREE.Raycaster();
+  private poolMatrix = new THREE.Matrix4();
+  private poolColor = new THREE.Color();
+  private poolVec3_forward = new THREE.Vector3(0, 0, -1);
+  private poolVec3_side = new THREE.Vector3(1, 0, 0);
+  private poolVec3_up = new THREE.Vector3(0, 1, 0);
+  private poolVec3_moveDir = new THREE.Vector3();
+  private poolVec3_temp = new THREE.Vector3();
+  private poolVec3_temp2 = new THREE.Vector3();
+  private poolVec2_center = new THREE.Vector2(0, 0);
+
+  // Incremental mesh update tracking
+  private pendingBlockUpdates: { x: number; y: number; z: number; type: number }[] = [];
+  private pendingFullRebuild = false;
+  private rebuildTimer: number | null = null;
+
+  // Frame counters for throttled checks
+  private frameCount = 0;
+
   // Mouse drag looking state
   private isPointerLocked = false;
   private isDragging = false;
@@ -488,6 +508,47 @@ export class GameEngine {
     });
   }
 
+  // Incremental block update: instantly hide/show single block without full rebuild
+  private applyIncrementalBlockUpdate(x: number, y: number, z: number, newType: BlockType) {
+    // Hide the old block's instance if it exists
+    for (const [type, mesh] of Object.entries(this.instancedMeshes)) {
+      const blockType = parseInt(type);
+      // Check if there's an instance at this position
+      for (let i = 0; i < mesh.count; i++) {
+        mesh.getMatrixAt(i, this.poolMatrix);
+        this.poolVec3_temp.setFromMatrixPosition(this.poolMatrix);
+        const mx = Math.round(this.poolVec3_temp.x);
+        const my = Math.round(this.poolVec3_temp.y);
+        const mz = Math.round(this.poolVec3_temp.z);
+        if (mx === x && my === y && mz === z) {
+          // Move this instance far away to hide it
+          this.poolMatrix.makeTranslation(0, -1000, 0);
+          mesh.setMatrixAt(i, this.poolMatrix);
+          mesh.instanceMatrix.needsUpdate = true;
+          return;
+        }
+      }
+    }
+  }
+
+  // Schedule a full rebuild on next idle frame (debounced)
+  private scheduleFullRebuild() {
+    if (this.pendingFullRebuild) return;
+    this.pendingFullRebuild = true;
+
+    if (this.rebuildTimer !== null) {
+      cancelAnimationFrame(this.rebuildTimer);
+    }
+
+    this.rebuildTimer = requestAnimationFrame(() => {
+      this.rebuildTimer = null;
+      this.pendingFullRebuild = false;
+      this.rebuildVoxelMeshesAsync((progress) => {
+        // silent rebuild
+      });
+    });
+  }
+
   // Control listeners
   private initControls() {
     window.addEventListener("keydown", (e) => {
@@ -615,23 +676,20 @@ export class GameEngine {
     this.thirdPerson = !this.thirdPerson;
   }
 
-  // Fast procedural voxel raycaster
+  // Fast procedural voxel raycaster (uses pooled raycaster)
   private performRaycast(action: "dig" | "place") {
-    const raycaster = new THREE.Raycaster();
-    // Center raycast
-    raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
-    const intersects = raycaster.intersectObjects(Object.values(this.instancedMeshes));
+    this.poolRaycaster.setFromCamera(this.poolVec2_center, this.camera);
+    const intersects = this.poolRaycaster.intersectObjects(Object.values(this.instancedMeshes));
 
     if (intersects.length > 0) {
       const hit = intersects[0];
       if (hit.distance <= 5.5) {
         const instMesh = hit.object as THREE.InstancedMesh;
         const instanceId = hit.instanceId!;
-        
-        // Recover absolute 3D block coordinates
-        const mat = new THREE.Matrix4();
-        instMesh.getMatrixAt(instanceId, mat);
-        const hitPos = new THREE.Vector3().setFromMatrixPosition(mat);
+
+        // Recover absolute 3D block coordinates using pooled matrix
+        instMesh.getMatrixAt(instanceId, this.poolMatrix);
+        const hitPos = this.poolVec3_temp.setFromMatrixPosition(this.poolMatrix);
         const bx = Math.round(hitPos.x);
         const by = Math.round(hitPos.y);
         const bz = Math.round(hitPos.z);
@@ -678,7 +736,7 @@ export class GameEngine {
             this.callbacks.onAchievementUnlocked("spawner_slayer", "毁灭怪源！");
           }
 
-          this.rebuildVoxelMeshes();
+          this.scheduleFullRebuild();
           this.triggerUpdateStats();
           this.checkAchievements();
         } else if (action === "place") {
@@ -745,7 +803,7 @@ export class GameEngine {
               // Force update UI
             }
 
-            this.rebuildVoxelMeshes();
+            this.scheduleFullRebuild();
             this.triggerUpdateStats();
             this.checkAchievements();
           }
@@ -934,56 +992,51 @@ export class GameEngine {
   // --- CORE GAME LOOP ANIMATION AND SIMULATION ---
   private animate() {
     requestAnimationFrame(() => this.animate());
+    this.frameCount++;
 
     // 1. Time / Day Cycle Progression
     this.dayTime += 0.0001;
     if (this.dayTime > 1) this.dayTime = 0;
 
-    // Modify background sky color based on day cycle
-    let skyCol = new THREE.Color(0xcce0ff); // Day blue
+    // Use pooled colors instead of new allocations
+    const skyCol = this.poolColor.set(0xcce0ff);
     let lightIntensity = 0.8;
     let ambientIntensity = 0.4;
     let fogDensity = 0.015;
 
     if (this.dayTime > 0.45 && this.dayTime < 0.55) {
-      // Sunset orange-purple
       const ratio = (this.dayTime - 0.45) * 10;
-      skyCol.lerpColors(new THREE.Color(0xcce0ff), new THREE.Color(0xfd5e53), ratio);
+      skyCol.lerpColors(this.poolColor.set(0xcce0ff), this.poolColor.set(0xfd5e53), ratio);
       lightIntensity = 0.8 - ratio * 0.6;
     } else if (this.dayTime >= 0.55 && this.dayTime <= 0.85) {
-      // Night deep blackish blue
       skyCol.setHex(0x050510);
       lightIntensity = 0.15;
       ambientIntensity = 0.15;
     } else if (this.dayTime > 0.85 && this.dayTime < 0.95) {
-      // Sunrise
       const ratio = (this.dayTime - 0.85) * 10;
-      skyCol.lerpColors(new THREE.Color(0x050510), new THREE.Color(0xcce0ff), ratio);
+      skyCol.lerpColors(this.poolColor.set(0x050510), this.poolColor.set(0xcce0ff), ratio);
       lightIntensity = 0.15 + ratio * 0.65;
       ambientIntensity = 0.15 + ratio * 0.25;
     }
 
-    // --- IMMERSIVE WEATHER ENVIRONMENT INTERACTION OVERRIDES ---
+    // --- WEATHER OVERRIDES ---
     if (this.currentWeather === "rain") {
-      // Shift sky to dark grey overcast storm clouds
-      skyCol.lerp(new THREE.Color(0x3e4554), 0.75);
-      lightIntensity *= 0.45; // Dim the light
+      skyCol.lerp(this.poolColor.set(0x3e4554), 0.75);
+      lightIntensity *= 0.45;
       ambientIntensity *= 0.7;
-      fogDensity = 0.028; // denser storm fog
+      fogDensity = 0.028;
     } else if (this.currentWeather === "snow") {
-      // Soft cozy winter whiteish grey
-      skyCol.lerp(new THREE.Color(0x9fa9ba), 0.65);
+      skyCol.lerp(this.poolColor.set(0x9fa9ba), 0.65);
       lightIntensity *= 0.55;
-      ambientIntensity *= 1.1; // snow bounces ambient light!
-      fogDensity = 0.024; // winter mist
+      ambientIntensity *= 1.1;
+      fogDensity = 0.024;
     }
 
     // Adjust environment based on player height
     if (this.playerPos.y < 14) {
-      // Dark caverns
       skyCol.setHex(0x020202);
       this.scene.fog!.color.setHex(0x020202);
-      (this.scene.fog as THREE.FogExp2).density = 0.045; // thick dark cave fog
+      (this.scene.fog as THREE.FogExp2).density = 0.045;
       this.ambientLight.intensity = 0.08;
       this.dirLight.intensity = 0.02;
     } else {
@@ -1000,45 +1053,51 @@ export class GameEngine {
     // 3. Entity and Mob AI updates
     this.updateMobs();
 
-    // 4. Particle Physics
-    this.updateParticles();
+    // 4. Particle Physics (skip if no particles)
+    if (this.particles.length > 0) {
+      this.updateParticles();
+    }
 
-    // 4a. Dropped Items physics and pickup vacuum
-    this.updateDroppedItems(0.016);
+    // 4a. Dropped Items physics
+    if (this.droppedItems.length > 0) {
+      this.updateDroppedItems(0.016);
+    }
 
-    // 4b. Weather Ticks & Falling Particles
-    this.updateWeather();
+    // 4b. Weather Ticks (skip in clear weather after timer)
+    if (this.currentWeather !== "clear" || this.weatherParticlesData.length > 0) {
+      this.updateWeather();
+    }
 
     // 4c. Night Zombie Spawning
     this.updateZombieSpawning(0.016);
 
-    // 4d. Nearby Hostile Mobs (Zombies) Update
-    this.zombieUpdateTick += 1;
-    if (this.zombieUpdateTick >= 5) {
-      this.zombieUpdateTick = 0;
+    // 4d. Nearby Zombies HUD (throttled to every 15 frames)
+    if (this.frameCount % 15 === 0) {
       this.updateNearbyZombiesHUD();
     }
 
-    // 5. Update targeted look block outline
+    // 5. Update targeted block outline (use pooled raycaster)
     this.updateTargetBlockOutline();
 
-    // 6. Discovery check of hidden structural chambers
-    this.world.checkStructureDiscovery(
-      this.playerPos.x,
-      this.playerPos.y,
-      this.playerPos.z,
-      (structId) => {
-        const found = this.world.structures.find((s) => s.id === structId);
-        if (found) {
-          audioManager.playLevelUp();
-          this.callbacks.onStructureDiscovered(found.name, found.icon);
-          this.spawnLevelUpParticles(this.playerPos.x, this.playerPos.y - 1, this.playerPos.z);
-          this.stats.structuresDiscovered++;
-          this.triggerUpdateStats();
-          this.checkAchievements();
+    // 6. Structure discovery (throttled to every 30 frames)
+    if (this.frameCount % 30 === 0) {
+      this.world.checkStructureDiscovery(
+        this.playerPos.x,
+        this.playerPos.y,
+        this.playerPos.z,
+        (structId) => {
+          const found = this.world.structures.find((s) => s.id === structId);
+          if (found) {
+            audioManager.playLevelUp();
+            this.callbacks.onStructureDiscovered(found.name, found.icon);
+            this.spawnLevelUpParticles(this.playerPos.x, this.playerPos.y - 1, this.playerPos.z);
+            this.stats.structuresDiscovered++;
+            this.triggerUpdateStats();
+            this.checkAchievements();
+          }
         }
-      }
-    );
+      );
+    }
 
     // 7. Core Three.js render call
     this.renderView();
@@ -1053,21 +1112,21 @@ export class GameEngine {
     // Gravity application
     if (!this.isFlying) {
       if (isWater) {
-        this.playerVel.y += -0.003; // reduced gravity under water
+        this.playerVel.y += -0.003;
         if (this.playerVel.y < -0.04) this.playerVel.y = -0.04;
       } else if (isLava) {
-        this.playerVel.y += -0.001; // super thick buoyancy
+        this.playerVel.y += -0.001;
         if (this.playerVel.y < -0.02) this.playerVel.y = -0.02;
       } else {
-        const gravityVal = this.activeMods.superJump ? -0.007 : -0.015; // low gravity with superJump
+        const gravityVal = this.activeMods.superJump ? -0.007 : -0.015;
         this.playerVel.y += gravityVal;
         if (this.playerVel.y < -0.4) this.playerVel.y = -0.4;
       }
     }
 
-    // Keyboard translation relative to looking angle yaw
-    const forwardVec = new THREE.Vector3(0, 0, -1).applyAxisAngle(new THREE.Vector3(0, 1, 0), this.cameraYaw);
-    const sideVec = new THREE.Vector3(1, 0, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), this.cameraYaw);
+    // Keyboard translation using pooled vectors
+    const forwardVec = this.poolVec3_forward.set(0, 0, -1).applyAxisAngle(this.poolVec3_up.set(0, 1, 0), this.cameraYaw);
+    const sideVec = this.poolVec3_side.set(1, 0, 0).applyAxisAngle(this.poolVec3_up.set(0, 1, 0), this.cameraYaw);
 
     let speedMultiplier = (this.keys["ShiftLeft"] ? 0.4 : 1.0) * (isUnderLiquid !== BlockType.AIR ? 0.5 : 1.0);
     if (this.activeMods.speedHacks) {
@@ -1075,15 +1134,14 @@ export class GameEngine {
     }
     const finalSpeed = this.playerSpeed * speedMultiplier;
 
-    const moveDir = new THREE.Vector3();
+    const moveDir = this.poolVec3_moveDir.set(0, 0, 0);
     if (this.keys["KeyW"]) moveDir.add(forwardVec);
-    if (this.keys["KeyS"]) moveDir.add(forwardVec.clone().negate());
-    if (this.keys["KeyA"]) moveDir.add(sideVec.clone().negate());
+    if (this.keys["KeyS"]) moveDir.add(this.poolVec3_temp.copy(forwardVec).negate());
+    if (this.keys["KeyA"]) moveDir.add(this.poolVec3_temp2.copy(sideVec).negate());
     if (this.keys["KeyD"]) moveDir.add(sideVec);
 
     moveDir.normalize().multiplyScalar(finalSpeed);
 
-    // X & Z horizontal update velocities
     this.playerVel.x = moveDir.x;
     this.playerVel.z = moveDir.z;
 
@@ -1093,13 +1151,12 @@ export class GameEngine {
       else if (this.keys["ShiftLeft"]) this.playerVel.y = -0.15;
       else this.playerVel.y = 0;
     } else {
-      // Normal Grounded or swimming Jumps
       if (this.keys["Space"]) {
         if (this.isGrounded) {
-          this.playerVel.y = this.activeMods.superJump ? 0.46 : 0.26; // jump twice as high!
+          this.playerVel.y = this.activeMods.superJump ? 0.46 : 0.26;
           this.isGrounded = false;
         } else if (isWater || isLava) {
-          this.playerVel.y = 0.06; // paddle up inside liquid
+          this.playerVel.y = 0.06;
         }
       }
     }
@@ -1381,23 +1438,31 @@ export class GameEngine {
       }
 
       // Move mob coordinates and resolve collisions with terrain
-      mob.position.x += mob.velocity.x;
-      if (this.checkMobCollisions(mob.position)) mob.position.x -= mob.velocity.x;
+      // Skip detailed collision for mobs very far from player (>32 blocks)
+      const needsCollision = distToPlayer < 32;
+      if (needsCollision) {
+        mob.position.x += mob.velocity.x;
+        if (this.checkMobCollisions(mob.position)) mob.position.x -= mob.velocity.x;
 
-      mob.position.z += mob.velocity.z;
-      if (this.checkMobCollisions(mob.position)) mob.position.z -= mob.velocity.z;
+        mob.position.z += mob.velocity.z;
+        if (this.checkMobCollisions(mob.position)) mob.position.z -= mob.velocity.z;
 
-      mob.position.y += mob.velocity.y;
-      if (this.checkMobCollisions(mob.position)) {
-        mob.position.y -= mob.velocity.y;
-        if (mob.velocity.y < 0) {
-          // Jump up steps automatically if hitting obstacle
-          if (mob.velocity.x !== 0 || mob.velocity.z !== 0) {
-            mob.velocity.y = 0.2;
-          } else {
-            mob.velocity.y = 0;
+        mob.position.y += mob.velocity.y;
+        if (this.checkMobCollisions(mob.position)) {
+          mob.position.y -= mob.velocity.y;
+          if (mob.velocity.y < 0) {
+            if (mob.velocity.x !== 0 || mob.velocity.z !== 0) {
+              mob.velocity.y = 0.2;
+            } else {
+              mob.velocity.y = 0;
+            }
           }
         }
+      } else {
+        // Simple movement without collision for distant mobs
+        mob.position.x += mob.velocity.x;
+        mob.position.z += mob.velocity.z;
+        mob.position.y += mob.velocity.y;
       }
 
       // Update mesh transforms
@@ -1498,7 +1563,7 @@ export class GameEngine {
       });
     }
 
-    this.rebuildVoxelMeshes();
+    this.scheduleFullRebuild();
     this.triggerUpdateStats();
   }
 
@@ -1570,7 +1635,7 @@ export class GameEngine {
     }
   }
 
-  // Particle System Update
+  // Particle System Update (only when particles exist)
   private updateParticles() {
     const posAttr = this.particleGeometry.getAttribute("position") as THREE.BufferAttribute;
     const colAttr = this.particleGeometry.getAttribute("color") as THREE.BufferAttribute;
@@ -1578,19 +1643,15 @@ export class GameEngine {
     const positions = posAttr.array as Float32Array;
     const colors = colAttr.array as Float32Array;
 
-    // Zero out attributes to re-populate visible particles
-    positions.fill(0);
-    colors.fill(0);
-
     let idx = 0;
-    this.particles.forEach((p, i) => {
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
       p.life++;
       if (p.life >= p.maxLife) {
         this.particles.splice(i, 1);
-        return;
+        continue;
       }
 
-      // Apply physics velocity + gravity
       p.velocity.y += p.gravity;
       p.position.add(p.velocity);
 
@@ -1605,7 +1666,18 @@ export class GameEngine {
         colors[offset + 2] = p.color.b;
         idx++;
       }
-    });
+    }
+
+    // Clear remaining slots
+    for (let i = idx; i < 500; i++) {
+      const offset = i * 3;
+      positions[offset] = 0;
+      positions[offset + 1] = -1000;
+      positions[offset + 2] = 0;
+      colors[offset] = 0;
+      colors[offset + 1] = 0;
+      colors[offset + 2] = 0;
+    }
 
     posAttr.needsUpdate = true;
     colAttr.needsUpdate = true;
@@ -2119,21 +2191,19 @@ export class GameEngine {
     }
   }
 
-  // Raycast update to show targeted box outline
+  // Raycast update to show targeted box outline (uses pooled raycaster)
   private updateTargetBlockOutline() {
-    const raycaster = new THREE.Raycaster();
-    raycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
-    const intersects = raycaster.intersectObjects(Object.values(this.instancedMeshes));
+    this.poolRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
+    const intersects = this.poolRaycaster.intersectObjects(Object.values(this.instancedMeshes));
 
     if (intersects.length > 0 && intersects[0].distance <= 5.5) {
       const hit = intersects[0];
       const instMesh = hit.object as THREE.InstancedMesh;
       const instanceId = hit.instanceId!;
-      
-      const mat = new THREE.Matrix4();
-      instMesh.getMatrixAt(instanceId, mat);
-      const hitPos = new THREE.Vector3().setFromMatrixPosition(mat);
-      
+
+      instMesh.getMatrixAt(instanceId, this.poolMatrix);
+      const hitPos = this.poolVec3_temp.setFromMatrixPosition(this.poolMatrix);
+
       this.targetOutlineMesh.position.copy(hitPos);
       this.targetOutlineMesh.visible = true;
     } else {
@@ -2143,25 +2213,22 @@ export class GameEngine {
 
   // Frame Renderer view camera placement
   private renderView() {
-    // Positioning camera relative to player position
-    const targetY = this.playerPos.y + 0.6; // head level (1.6 units offset)
+    const targetY = this.playerPos.y + 0.6;
 
     if (this.thirdPerson) {
-      // Calculate offset behind player
-      const offset = new THREE.Vector3(0, 0, this.cameraDistance)
-        .applyAxisAngle(new THREE.Vector3(1, 0, 0), this.cameraPitch)
-        .applyAxisAngle(new THREE.Vector3(0, 1, 0), this.cameraYaw);
+      const offset = this.poolVec3_temp.set(0, 0, this.cameraDistance)
+        .applyAxisAngle(this.poolVec3_temp2.set(1, 0, 0), this.cameraPitch)
+        .applyAxisAngle(this.poolVec3_up.set(0, 1, 0), this.cameraYaw);
 
-      this.camera.position.copy(this.playerPos).add(new THREE.Vector3(0, 0.6, 0)).add(offset);
+      this.camera.position.copy(this.playerPos).add(this.poolVec3_moveDir.set(0, 0.6, 0)).add(offset);
       this.camera.lookAt(this.playerPos.x, targetY, this.playerPos.z);
     } else {
       this.camera.position.set(this.playerPos.x, targetY, this.playerPos.z);
-      // Direct first-person camera Euler pitch/yaw rotation looking vector
-      const targetLook = new THREE.Vector3(0, 0, -1)
-        .applyAxisAngle(new THREE.Vector3(1, 0, 0), this.cameraPitch)
-        .applyAxisAngle(new THREE.Vector3(0, 1, 0), this.cameraYaw);
+      const targetLook = this.poolVec3_forward.set(0, 0, -1)
+        .applyAxisAngle(this.poolVec3_temp2.set(1, 0, 0), this.cameraPitch)
+        .applyAxisAngle(this.poolVec3_up.set(0, 1, 0), this.cameraYaw);
 
-      this.camera.lookAt(this.camera.position.clone().add(targetLook));
+      this.camera.lookAt(this.camera.position.x + targetLook.x, this.camera.position.y + targetLook.y, this.camera.position.z + targetLook.z);
     }
 
     this.renderer.render(this.scene, this.camera);
