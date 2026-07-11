@@ -71,14 +71,14 @@ export const HUD: React.FC<HUDProps> = ({
   const [joystickOffset, setJoystickOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [lastDamageFlash, setLastDamageFlash] = useState(false);
 
-  // Red damage screen flash effect
-  useEffect(() => {
-    if (hp < 20 && hp > 0) {
-      setLastDamageFlash(true);
-      const t = setTimeout(() => setLastDamageFlash(false), 300);
-      return () => clearTimeout(t);
-    }
-  }, [hp]);
+  // Red damage screen flash effect - DISABLED: replaced by localized mining particles
+  // useEffect(() => {
+  //   if (hp < 20 && hp > 0) {
+  //     setLastDamageFlash(true);
+  //     const t = setTimeout(() => setLastDamageFlash(false), 300);
+  //     return () => clearTimeout(t);
+  //   }
+  // }, [hp]);
 
   // Detect mobile environment
   useEffect(() => {
@@ -306,17 +306,8 @@ export const HUD: React.FC<HUDProps> = ({
         <div className="h-3 w-[2px] bg-white opacity-85 absolute"></div>
       </div>
 
-      {/* 3. AMBIENT SCREEN DAMAGE/BURNING TINTS OVERLAYS */}
-      <AnimatePresence>
-        {lastDamageFlash && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 0.35 }}
-            exit={{ opacity: 0 }}
-            className="absolute inset-0 bg-red-600/35 mix-blend-multiply border-[20px] border-red-700 rounded pointer-events-none z-10"
-          />
-        )}
-      </AnimatePresence>
+      {/* 3. AMBIENT SCREEN DAMAGE/BURNING TINTS OVERLAYS - DISABLED */}
+      {/* Screen flash removed - damage is now shown via localized particle effects only */}
 
       {/* 4. MOBILE TOUCH INTERACTION HUD CONTROLS */}
       {showJoystick && (

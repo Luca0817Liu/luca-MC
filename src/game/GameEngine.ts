@@ -921,31 +921,63 @@ export class GameEngine {
 
   // Render particles
   private spawnBlockParticles(bx: number, by: number, bz: number, blockType: BlockType) {
-    const count = 25;
-    // Get colors approximation based on block
-    let col = new THREE.Color(0x8e8e8e);
-    if (blockType === BlockType.GRASS) col.setHex(0x558b2f);
-    else if (blockType === BlockType.DIRT) col.setHex(0x6d4c41);
-    else if (blockType === BlockType.SAND || blockType === BlockType.SANDSTONE) col.setHex(0xfff59d);
-    else if (blockType === BlockType.WOOD || blockType === BlockType.PLANK) col.setHex(0x8d6e63);
-    else if (blockType === BlockType.LEAVES) col.setHex(0x388e3c);
-    else if (blockType === BlockType.WATER) col.setHex(0x2196f3);
-    else if (blockType === BlockType.LAVA) col.setHex(0xff5722);
-    else if (blockType === BlockType.DIAMOND_ORE) col.setHex(0x00e5ff);
+    const count = 40;
+    const centerX = bx + 0.5;
+    const centerY = by + 0.5;
+    const centerZ = bz + 0.5;
 
-    for (let i = 0; i < count; i++) {
+    // Pick vibrant color based on block type
+    let col = this.poolColor.set(0x8e8e8e);
+    if (blockType === BlockType.GRASS) col.setHex(0x7cb342);
+    else if (blockType === BlockType.DIRT) col.setHex(0x8d6e4c);
+    else if (blockType === BlockType.SAND || blockType === BlockType.SANDSTONE) col.setHex(0xf5d76e);
+    else if (blockType === BlockType.WOOD || blockType === BlockType.PLANK) col.setHex(0xa0724e);
+    else if (blockType === BlockType.LEAVES) col.setHex(0x4caf50);
+    else if (blockType === BlockType.WATER) col.setHex(0x42a5f5);
+    else if (blockType === BlockType.LAVA) col.setHex(0xff7043);
+    else if (blockType === BlockType.DIAMOND_ORE) col.setHex(0x00e5ff);
+    else if (blockType === BlockType.STONE) col.setHex(0x9e9e9e);
+
+    // Outer burst ring - fast outward particles
+    for (let i = 0; i < 20; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const phi = Math.random() * Math.PI - Math.PI / 2;
+      const speed = 0.18 + Math.random() * 0.22;
       this.particles.push({
-        position: new THREE.Vector3(bx + 0.5, by + 0.5, bz + 0.5),
+        position: new THREE.Vector3(centerX, centerY, centerZ),
         velocity: new THREE.Vector3(
-          (Math.random() - 0.5) * 0.15,
-          Math.random() * 0.18 + 0.05,
-          (Math.random() - 0.5) * 0.15
+          Math.cos(phi) * Math.cos(angle) * speed,
+          Math.sin(phi) * speed + 0.06,
+          Math.cos(phi) * Math.sin(angle) * speed
         ),
-        color: col.clone().multiplyScalar(0.7 + Math.random() * 0.4),
-        size: 0.1 + Math.random() * 0.1,
+        color: col.clone().multiplyScalar(0.6 + Math.random() * 0.5),
+        size: 0.12 + Math.random() * 0.14,
         life: 0,
-        maxLife: 30 + Math.floor(Math.random() * 30),
-        gravity: -0.007
+        maxLife: 18 + Math.floor(Math.random() * 16),
+        gravity: -0.008
+      });
+    }
+
+    // Inner dust cloud - slower, smaller particles that linger
+    for (let i = 0; i < 20; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const dist = Math.random() * 0.4;
+      this.particles.push({
+        position: new THREE.Vector3(
+          centerX + Math.cos(angle) * dist,
+          centerY + Math.random() * 0.3,
+          centerZ + Math.sin(angle) * dist
+        ),
+        velocity: new THREE.Vector3(
+          Math.cos(angle) * (0.04 + Math.random() * 0.08),
+          Math.random() * 0.06 + 0.02,
+          Math.sin(angle) * (0.04 + Math.random() * 0.08)
+        ),
+        color: col.clone().multiplyScalar(0.5 + Math.random() * 0.3),
+        size: 0.06 + Math.random() * 0.08,
+        life: 0,
+        maxLife: 25 + Math.floor(Math.random() * 20),
+        gravity: -0.003
       });
     }
   }
